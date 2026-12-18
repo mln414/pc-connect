@@ -1,0 +1,19 @@
+# Environment and local secrets
+.env
+.env.*
+!.env.example
+
+# Editor and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+
+# Common generated output
+build/
+dist/
+coverage/
+node_modules/
+__pycache__/
+*.py[cod]
