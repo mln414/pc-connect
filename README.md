@@ -1,25 +1,53 @@
 # PC Connect
 
-PC Connect is a project for connecting a mobile device to a computer and using the phone as a keyboard or mouse.
+Use an Android phone as a keyboard and mouse for a Windows PC over local Wi-Fi.
 
-## Connection approach
+## Requirements
 
-The first version will use Wi-Fi on the same local network:
+- Windows 10 or later.
+- Python 3.11 or later.
+- Android 8.0 (API 26) or later.
+- Both devices on the same private Wi-Fi network.
 
-1. The PC app starts a local connection service and displays a QR code for pairing.
-2. The mobile app scans the code and requests a connection.
-3. The user approves pairing on the PC.
-4. The phone sends keyboard and mouse events to the PC over an encrypted connection.
-5. The PC app translates approved events into operating-system input.
+## Run the PC host
 
-Pairing, encryption, and network boundaries are described in [docs/connection-architecture.md](docs/connection-architecture.md).
+In PowerShell, from the project root:
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r server\requirements.txt
+.\.venv\Scripts\python.exe server\pc_connect.py
+```
+
+Keep the PC Connect window open. It displays the current session's QR pairing code. If Windows Firewall prompts, allow Python on **private networks only**. Never enable public-network access or router port forwarding for this app.
+
+## Build and install the Android app
+
+Install Android Studio and its Android SDK (API 35), then build the debug APK from PowerShell:
+
+```powershell
+cd mobile\android
+.\gradlew.bat assembleDebug
+```
+
+The APK is written to `mobile\android\app\build\outputs\apk\debug\app-debug.apk`. Install it on the phone, connect both devices to the same Wi-Fi, start the PC host, and scan its QR code in PC Connect. Approve the request in the PC window.
+
+## Controls
+
+- Drag on the touchpad to move the PC pointer.
+- Tap to left-click; use the buttons for left- and right-click.
+- Drag with two fingers to scroll.
+- Enter text on the phone and tap **Send text**; use the shortcut buttons for common keys.
+- Use **Disconnect** on the phone or close the PC host to end the session.
+
+The PC creates a short-lived TLS certificate for each session. The QR code pins that certificate to the Android connection. A new scan is needed after a session ends or the pairing code expires. The PC asks before accepting input from a phone.
+
+See [docs/connection-architecture.md](docs/connection-architecture.md) for pairing, protocol, and security details.
 
 ## Project layout
 
-- `desktop/` - Computer-side application and operating-system input integration.
-- `mobile/` - Mobile-side pairing, touchpad, and keyboard interface.
-- `server/` - Local Wi-Fi connection service and input-event handling.
+- `desktop/` - Reserved for a future packaged Windows desktop application.
+- `mobile/android/` - Native Android application.
+- `server/` - Windows pairing window, TLS/WebSocket server, and input relay.
 - `docs/` - Project and protocol documentation.
-- `tests/` - Automated tests.
-
-This repository currently contains only the starter structure and architecture decision. Connection and input-control functionality have not been implemented yet.
+- `tests/` - PC protocol and input-validation tests.

@@ -2,43 +2,44 @@
 
 ## Decision
 
-For the first version, the mobile device and PC communicate over the same Wi-Fi network. The PC hosts a local connection service; the mobile app connects to that service. The PC remains responsible for translating authorized input events into operating-system keyboard and mouse input.
+The first version uses a native Android app and a Windows PC host. Both devices must be on the same private Wi-Fi network. The PC binds its WebSocket server to its active private IPv4 address, and the Android app connects directly to that address. The PC remains responsible for translating authorized input events into Windows keyboard and mouse input.
 
 ## Pairing and connection flow
 
-1. The PC app starts its service on a private local-network interface and displays a QR code containing the connection address and a short-lived pairing secret.
-2. The mobile app scans the QR code and establishes an encrypted connection to that address.
+1. The PC app creates a session-only TLS certificate, starts its service on a private local-network interface, and displays a QR code containing the connection address, SHA-256 certificate fingerprint, and a random 256-bit pairing secret.
+2. The Android app scans the QR code and connects over `wss://`. It pins the exact certificate fingerprint from the code instead of trusting arbitrary certificates.
 3. The PC shows a pairing request for the user to approve or reject.
-4. On approval, the PC associates the mobile device with the session. The pairing secret expires and must not be reused as a permanent credential.
-5. While connected, the phone sends typed text, key actions, pointer movement, clicks, and scroll events.
-6. The PC validates each event and uses supported operating-system APIs to apply it.
-7. Either app can end the session. The PC can revoke a paired device or stop accepting connections at any time.
+4. On approval, the PC accepts that single mobile connection. The pairing secret expires after five minutes, is accepted only once, and is not stored for future sessions.
+5. While connected, the phone sends text, supported key actions, pointer movement, clicks, and scroll events.
+6. The PC validates each event and uses the Windows `SendInput` API or cursor APIs to apply it.
+7. Either app can end the session. Closing the PC host also ends the session and removes its temporary certificate and private key.
 
 ## Security boundaries
 
-- Accept connections only on private local-network interfaces; do not expose the service to the public internet.
-- Encrypt the mobile-to-PC connection and authenticate pairing. The final protocol must verify the PC endpoint rather than silently trusting any certificate presented on the network.
-- Require approval on the PC before accepting input from a new device.
-- Accept input only from a device paired to the active session.
-- Expire pairing secrets and do not log typed text or key contents.
+- Bind only to the active private IPv4 interface; do not expose the service to the public internet.
+- Encrypt the mobile-to-PC connection and pin the PC's short-lived certificate fingerprint received in the QR code.
+- Use a cryptographically random, 256-bit, five-minute pairing secret and constant-time secret comparison.
+- Require approval on the PC before accepting input. Only one phone may connect to the active session.
+- Expire the one-time pairing secret after five minutes. It cannot be reused or restored after the PC session ends.
+- Do not log typed text, key contents, pairing secrets, or private-key material.
 - Provide a visible connected state, a PC-side stop control, and a way to revoke paired devices.
-- Treat firewall permission as limited to private networks; never instruct users to enable public-network access or router port forwarding.
-- Validate message types, sizes, and rates on the PC before passing input to the operating system.
+- Allow Windows Firewall access only on private networks; never use public-network access or router port forwarding.
+- Limit WebSocket message size, rate-limit input events, and validate event types, key names, and value ranges before passing input to Windows.
 
 ## Initial scope
 
-- Discover or scan to connect devices on the same Wi-Fi network.
-- Pair one mobile device with explicit PC approval.
+- Scan a QR code to connect one Android phone to the Windows PC on the same Wi-Fi network.
+- Pair the phone with explicit PC approval and certificate pinning.
 - Provide basic touchpad, click, scroll, and keyboard input.
-- Disconnect and revoke the mobile pairing from the PC.
+- Disconnect from either device; stop the PC host to revoke the session.
 
-Remote access outside the local network, multiple simultaneously controlling devices, file transfer, clipboard synchronization, and unattended pairing are out of scope for the initial version.
+Persistent device enrollment, remote access outside the local network, multiple simultaneously controlling devices, file transfer, clipboard synchronization, and unattended pairing are out of scope for the initial version. Re-pair after restarting the PC host.
 
 ## Project boundaries
 
-- `mobile/` owns QR scanning, pairing UI, touchpad gestures, and keyboard interaction.
-- `server/` owns the local encrypted connection, session pairing, and input-event validation.
-- `desktop/` owns service lifecycle, user approval, connection visibility, and OS-specific input integration.
+- `mobile/android/` owns QR scanning, certificate pinning, connection state, touchpad gestures, and keyboard interaction.
+- `server/` owns the local TLS/WebSocket connection, one-time pairing, explicit user approval, input-event validation, and Windows input injection.
+- `desktop/` is reserved for a future packaged Windows application.
 - `tests/` covers connection, pairing, input validation, and disconnection behavior.
 
-This document records the intended design; it does not mean these features have been implemented.
+The first implementation is a manually started Python host and a debug Android APK. It is an MVP and is not a signed Windows installer or production mobile release.

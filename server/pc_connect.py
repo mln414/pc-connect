@@ -1,0 +1,593 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import ipaddress
+import json
+import math
+import os
+import queue
+import secrets
+import socket
+import ssl
+import tempfile
+import threading
+import time
+import tkinter as tk
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from tkinter import messagebox, ttk
+from typing import Any
+
+import qrcode
+import websockets
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+from PIL import ImageTk
+from websockets.asyncio.server import ServerConnection
+
+
+PORT = 8765
+PAIRING_LIFETIME_SECONDS = 300
+MAX_EVENTS_PER_SECOND = 120
+
+
+class ProtocolError(ValueError):
+    pass
+
+
+class EventRateLimiter:
+    def __init__(
+        self, limit: int = MAX_EVENTS_PER_SECOND, interval: float = 1.0
+    ) -> None:
+        self._limit = limit
+        self._interval = interval
+        self._started = time.monotonic()
+        self._count = 0
+
+    def allow(self, now: float | None = None) -> bool:
+        current = time.monotonic() if now is None else now
+        if current - self._started >= self._interval:
+            self._started = current
+            self._count = 0
+        if self._count >= self._limit:
+            return False
+        self._count += 1
+        return True
+
+
+def _bounded_number(value: Any, name: str, minimum: float, maximum: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ProtocolError(f"{name} must be a number")
+    number = float(value)
+    if not math.isfinite(number) or not minimum <= number <= maximum:
+        raise ProtocolError(f"{name} is outside its allowed range")
+    return number
+
+
+def validate_event(payload: str) -> dict[str, Any]:
+    try:
+        event = json.loads(payload)
+    except json.JSONDecodeError as error:
+        raise ProtocolError("Invalid event JSON") from error
+    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+        raise ProtocolError("Expected an input event")
+
+    event_type = event["type"]
+    if event_type == "move":
+        return {
+            "type": "move",
+            "dx": _bounded_number(event.get("dx"), "dx", -500.0, 500.0),
+            "dy": _bounded_number(event.get("dy"), "dy", -500.0, 500.0),
+        }
+    if event_type == "scroll":
+        return {"type": "scroll", "dy": _bounded_number(event.get("dy"), "dy", -10, 10)}
+    if event_type == "click":
+        button = event.get("button")
+        if not isinstance(button, str) or button not in {"left", "right", "middle"}:
+            raise ProtocolError("Unsupported mouse button")
+        return {"type": "click", "button": button}
+    if event_type == "text":
+        text = event.get("text")
+        if not isinstance(text, str) or not 1 <= len(text) <= 100:
+            raise ProtocolError("Text must contain between 1 and 100 characters")
+        if any(
+            (ord(character) < 0x20 and character not in "\t\n\r")
+            or 0xD800 <= ord(character) <= 0xDFFF
+            for character in text
+        ):
+            raise ProtocolError("Text contains unsupported control characters")
+        return {"type": "text", "text": text}
+    if event_type == "key":
+        key = event.get("key")
+        allowed_keys = {
+            "BACKSPACE",
+            "DELETE",
+            "ENTER",
+            "TAB",
+            "ESCAPE",
+            "HOME",
+            "END",
+            "ARROW_LEFT",
+            "ARROW_RIGHT",
+            "ARROW_UP",
+            "ARROW_DOWN",
+            "PAGE_UP",
+            "PAGE_DOWN",
+        }
+        if not isinstance(key, str) or key not in allowed_keys:
+            raise ProtocolError("Unsupported key")
+        return {"type": "key", "key": key}
+    raise ProtocolError("Unsupported event type")
+
+
+def make_certificate(host: str) -> tuple[bytes, bytes, str]:
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "PC Connect")])
+    now = datetime.now(timezone.utc)
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(private_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(days=2))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(host))]),
+            critical=False,
+        )
+    )
+    certificate = builder.sign(private_key, hashes.SHA256())
+    certificate_pem = certificate.public_bytes(serialization.Encoding.PEM)
+    private_key_pem = private_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    fingerprint = hashlib.sha256(
+        certificate.public_bytes(serialization.Encoding.DER)
+    ).hexdigest()
+    return certificate_pem, private_key_pem, fingerprint
+
+
+def local_ipv4_address() -> str:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route_probe:
+        route_probe.connect(("192.0.2.1", 80))
+        address = route_probe.getsockname()[0]
+    if not ipaddress.ip_address(address).is_private:
+        raise RuntimeError("The active network interface is not a private network.")
+    return address
+
+
+class WindowsInput:
+    _KEYS = {
+        "BACKSPACE": 0x08,
+        "TAB": 0x09,
+        "ENTER": 0x0D,
+        "ESCAPE": 0x1B,
+        "HOME": 0x24,
+        "ARROW_LEFT": 0x25,
+        "ARROW_UP": 0x26,
+        "ARROW_RIGHT": 0x27,
+        "ARROW_DOWN": 0x28,
+        "DELETE": 0x2E,
+        "PAGE_UP": 0x21,
+        "PAGE_DOWN": 0x22,
+        "END": 0x23,
+    }
+
+    def __init__(self) -> None:
+        if os.name != "nt":
+            raise RuntimeError("PC Connect input control is supported on Windows only.")
+        import ctypes
+        from ctypes import wintypes
+
+        self._ctypes = ctypes
+        self._wintypes = wintypes
+
+        class MouseInput(ctypes.Structure):
+            _fields_ = [
+                ("dx", wintypes.LONG),
+                ("dy", wintypes.LONG),
+                ("mouse_data", wintypes.DWORD),
+                ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("extra_info", ctypes.POINTER(wintypes.ULONG)),
+            ]
+
+        class KeyboardInput(ctypes.Structure):
+            _fields_ = [
+                ("virtual_key", wintypes.WORD),
+                ("scan_code", wintypes.WORD),
+                ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("extra_info", ctypes.POINTER(wintypes.ULONG)),
+            ]
+
+        class HardwareInput(ctypes.Structure):
+            _fields_ = [
+                ("message", wintypes.DWORD),
+                ("param_l", wintypes.WORD),
+                ("param_h", wintypes.WORD),
+            ]
+
+        class InputUnion(ctypes.Union):
+            _fields_ = [
+                ("mouse", MouseInput),
+                ("keyboard", KeyboardInput),
+                ("hardware", HardwareInput),
+            ]
+
+        class Input(ctypes.Structure):
+            _anonymous_ = ("union",)
+            _fields_ = [("type", wintypes.DWORD), ("union", InputUnion)]
+
+        class Point(ctypes.Structure):
+            _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+        self._mouse_input = MouseInput
+        self._keyboard_input = KeyboardInput
+        self._input = Input
+        self._point = Point
+        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+    def _send(self, *inputs: Any) -> None:
+        ctypes = self._ctypes
+        array = (self._input * len(inputs))(*inputs)
+        sent = self._user32.SendInput(
+            len(inputs), ctypes.byref(array), ctypes.sizeof(self._input)
+        )
+        if sent != len(inputs):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def _mouse(self, flags: int, data: int = 0) -> Any:
+        return self._input(
+            type=0,
+            mouse=self._mouse_input(
+                dx=0, dy=0, mouse_data=data, flags=flags, time=0, extra_info=None
+            ),
+        )
+
+    def _keyboard(self, *, code: int = 0, scan_code: int = 0, flags: int = 0) -> Any:
+        return self._input(
+            type=1,
+            keyboard=self._keyboard_input(
+                virtual_key=code,
+                scan_code=scan_code,
+                flags=flags,
+                time=0,
+                extra_info=None,
+            ),
+        )
+
+    def handle(self, event: dict[str, Any]) -> None:
+        user32 = self._user32
+        if event["type"] == "move":
+            point = self._point()
+            if not user32.GetCursorPos(self._ctypes.byref(point)):
+                raise self._ctypes.WinError(self._ctypes.get_last_error())
+            min_x = user32.GetSystemMetrics(76)
+            min_y = user32.GetSystemMetrics(77)
+            x = max(
+                min_x,
+                min(
+                    min_x + user32.GetSystemMetrics(78) - 1,
+                    point.x + round(event["dx"] * 1.6),
+                ),
+            )
+            y = max(
+                min_y,
+                min(
+                    min_y + user32.GetSystemMetrics(79) - 1,
+                    point.y + round(event["dy"] * 1.6),
+                ),
+            )
+            if not user32.SetCursorPos(x, y):
+                raise self._ctypes.WinError(self._ctypes.get_last_error())
+            return
+        if event["type"] == "scroll":
+            self._send(self._mouse(0x0800, round(event["dy"] * 120) & 0xFFFFFFFF))
+            return
+        if event["type"] == "click":
+            flags = {
+                "left": (0x0002, 0x0004),
+                "right": (0x0008, 0x0010),
+                "middle": (0x0020, 0x0040),
+            }[event["button"]]
+            self._send(self._mouse(flags[0]), self._mouse(flags[1]))
+            return
+        if event["type"] == "key":
+            key = self._KEYS[event["key"]]
+            self._send(
+                self._keyboard(code=key),
+                self._keyboard(code=key, flags=0x0002),
+            )
+            return
+        if event["type"] == "text":
+            utf16_text = event["text"].encode("utf-16-le")
+            for offset in range(0, len(utf16_text), 2):
+                scan_code = int.from_bytes(utf16_text[offset:offset + 2], "little")
+                self._send(
+                    self._keyboard(scan_code=scan_code, flags=0x0004),
+                    self._keyboard(scan_code=scan_code, flags=0x0004 | 0x0002),
+                )
+
+
+@dataclass
+class PairingRequest:
+    device_id: str
+    decision: threading.Event
+    approved: bool = False
+
+
+class PairingServer:
+    def __init__(
+        self,
+        host: str,
+        token: str,
+        ssl_context: ssl.SSLContext,
+        input_sink: Any,
+        ui_events: queue.Queue[tuple[str, Any]],
+        port: int = PORT,
+    ) -> None:
+        self.host = host
+        self.token = token
+        self.port = port
+        self.ssl_context = ssl_context
+        self.input_sink = input_sink
+        self.ui_events = ui_events
+        self._approval_lock = asyncio.Lock()
+        self._approval_pending = False
+        self._client_connected = False
+        self._token_consumed = False
+        self._token_expires = time.monotonic() + PAIRING_LIFETIME_SECONDS
+        self._stopping = threading.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    async def run(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        async with websockets.serve(
+            self._handle_connection,
+            self.host,
+            self.port,
+            ssl=self.ssl_context,
+            max_size=4096,
+            max_queue=8,
+            open_timeout=10,
+            ping_interval=20,
+            ping_timeout=20,
+        ) as server:
+            actual_port = server.sockets[0].getsockname()[1]
+            self.ui_events.put(("started", actual_port))
+            await asyncio.to_thread(self._stopping.wait)
+
+    def stop(self) -> None:
+        self._stopping.set()
+
+    def approve(self, request: PairingRequest, approved: bool) -> None:
+        request.approved = approved
+        request.decision.set()
+
+    async def _handle_connection(self, websocket: ServerConnection) -> None:
+        if time.monotonic() >= self._token_expires or self._token_consumed:
+            await websocket.close(1008, "Pairing code expired")
+            return
+        approved = False
+        reserved = False
+        try:
+            payload = await asyncio.wait_for(websocket.recv(), timeout=10)
+            if not isinstance(payload, str):
+                raise ProtocolError("Expected a text pairing message")
+            try:
+                request_payload = json.loads(payload)
+            except json.JSONDecodeError as error:
+                raise ProtocolError("Invalid pairing request") from error
+            if (
+                not isinstance(request_payload, dict)
+                or set(request_payload) != {"type", "token"}
+                or request_payload["type"] != "pair"
+                or not isinstance(request_payload["token"], str)
+                or not secrets.compare_digest(request_payload["token"], self.token)
+            ):
+                raise ProtocolError("Pairing credentials were rejected")
+
+            async with self._approval_lock:
+                if (
+                    self._approval_pending
+                    or self._client_connected
+                    or self._token_consumed
+                    or time.monotonic() >= self._token_expires
+                ):
+                    await websocket.close(1008, "PC Connect session is unavailable")
+                    return
+                self._approval_pending = True
+                reserved = True
+
+            request = PairingRequest(
+                device_id=secrets.token_hex(4),
+                decision=threading.Event(),
+            )
+            self.ui_events.put(("pairing-request", request))
+            approval_timeout = max(0, self._token_expires - time.monotonic())
+            if not await asyncio.to_thread(request.decision.wait, approval_timeout):
+                await websocket.close(1008, "Pairing code expired")
+                return
+            if not request.approved or time.monotonic() >= self._token_expires:
+                await websocket.close(1008, "Pairing was not approved")
+                return
+            async with self._approval_lock:
+                self._token_consumed = True
+                self._client_connected = True
+            approved = True
+            await websocket.send(json.dumps({"type": "paired"}))
+            self.ui_events.put(("connected", request.device_id))
+            limiter = EventRateLimiter()
+            async for message in websocket:
+                if not isinstance(message, str) or not limiter.allow():
+                    await websocket.close(1008, "Input rate limit exceeded")
+                    return
+                try:
+                    event = validate_event(message)
+                    self.input_sink.handle(event)
+                except ProtocolError:
+                    await websocket.close(1008, "Invalid input event")
+                    return
+        except asyncio.TimeoutError:
+            await websocket.close(1008, "Pairing request timed out")
+        except ProtocolError:
+            await websocket.close(1008, "Pairing credentials were rejected")
+        except websockets.exceptions.ConnectionClosed:
+            pass
+        except Exception as error:
+            self.ui_events.put(("server-error", str(error)))
+            await websocket.close(1011, "PC input could not be applied")
+        finally:
+            if reserved:
+                async with self._approval_lock:
+                    self._approval_pending = False
+                    if approved:
+                        self._client_connected = False
+                if approved:
+                    self.ui_events.put(("disconnected", None))
+
+
+class PcConnectWindow:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("PC Connect")
+        self.root.geometry("440x640")
+        self.root.resizable(False, False)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self.stop_event: threading.Event | None = None
+        self.server: PairingServer | None = None
+        self.temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        self.qr_image: ImageTk.PhotoImage | None = None
+
+        content = ttk.Frame(root, padding=24)
+        content.pack(fill="both", expand=True)
+        ttk.Label(content, text="PC Connect", font=("Segoe UI", 22, "bold")).pack()
+        ttk.Label(
+            content,
+            text="Connect your phone to this PC on the same Wi-Fi network.",
+            wraplength=360,
+            justify="center",
+        ).pack(pady=(8, 16))
+        self.qr_label = ttk.Label(content)
+        self.qr_label.pack(pady=8)
+        self.status = ttk.Label(content, text="Starting secure local server…")
+        self.status.pack(pady=12)
+        ttk.Label(
+            content,
+            text="Scan this QR code from PC Connect on Android. Approve the pairing request here.",
+            wraplength=360,
+            justify="center",
+        ).pack(pady=8)
+        ttk.Label(
+            content,
+            text="Pairing is for this session only. Closing this window disconnects your phone.",
+            wraplength=360,
+            justify="center",
+        ).pack(pady=4)
+        self.root.after(100, self._poll_events)
+        self.root.after(100, self._start_server)
+
+    def _start_server(self) -> None:
+        try:
+            host = local_ipv4_address()
+            token = secrets.token_hex(32)
+            certificate_pem, private_key_pem, fingerprint = make_certificate(host)
+            self.temp_dir = tempfile.TemporaryDirectory(prefix="pc-connect-")
+            certificate_path = os.path.join(self.temp_dir.name, "certificate.pem")
+            key_path = os.path.join(self.temp_dir.name, "private-key.pem")
+            with open(certificate_path, "wb") as file:
+                file.write(certificate_pem)
+            with open(key_path, "wb") as file:
+                file.write(private_key_pem)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(certificate_path, key_path)
+            qr_payload = json.dumps(
+                {
+                    "url": f"wss://{host}:{PORT}",
+                    "pin": fingerprint,
+                    "token": token,
+                },
+                separators=(",", ":"),
+            )
+            qr = qrcode.QRCode(box_size=4, border=4)
+            qr.add_data(qr_payload)
+            qr.make(fit=True)
+            with qr.make_image(fill_color="black", back_color="white") as image:
+                image_path = os.path.join(self.temp_dir.name, "pairing.png")
+                image.save(image_path)
+            from PIL import Image
+
+            with Image.open(image_path) as image:
+                self.qr_image = ImageTk.PhotoImage(image.copy())
+            self.qr_label.configure(image=self.qr_image)
+            self.status.configure(text=f"Waiting for phone on {host}…")
+
+            input_sink = WindowsInput()
+            self.server = PairingServer(host, token, context, input_sink, self.events)
+            self.stop_event = self.server._stopping
+            threading.Thread(
+                target=self._run_server, name="pc-connect-server", daemon=True
+            ).start()
+        except Exception as error:
+            self.status.configure(text="Could not start the secure Wi-Fi server.")
+            messagebox.showerror("PC Connect", str(error), parent=self.root)
+
+    def _run_server(self) -> None:
+        try:
+            if self.server is None:
+                raise RuntimeError("The server was not initialized.")
+            asyncio.run(self.server.run())
+        except Exception as error:
+            self.events.put(("server-error", str(error)))
+
+    def _poll_events(self) -> None:
+        try:
+            while True:
+                event_name, details = self.events.get_nowait()
+                if event_name == "started":
+                    self.status.configure(text=f"Waiting for phone on port {details}…")
+                elif event_name == "pairing-request":
+                    approved = messagebox.askyesno(
+                        "Pair mobile device",
+                        "A phone with a valid pairing code wants to control this PC.\n\nAllow input from this phone?",
+                        parent=self.root,
+                    )
+                    if self.server is not None:
+                        self.server.approve(details, approved)
+                elif event_name == "connected":
+                    self.status.configure(text="Phone connected. This PC accepts its input.")
+                elif event_name == "disconnected":
+                    self.status.configure(text="Phone disconnected. Restart PC Connect to pair again.")
+                elif event_name == "server-error":
+                    self.status.configure(text="Connection stopped because of an error.")
+                    messagebox.showerror("PC Connect", details, parent=self.root)
+        except queue.Empty:
+            pass
+        if self.root.winfo_exists():
+            self.root.after(100, self._poll_events)
+
+    def close(self) -> None:
+        if self.server is not None:
+            self.server.stop()
+        if self.temp_dir is not None:
+            self.temp_dir.cleanup()
+        self.root.destroy()
+
+
+def main() -> None:
+    root = tk.Tk()
+    PcConnectWindow(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
