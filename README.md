@@ -19,7 +19,7 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe server\pc_connect.py
 ```
 
-Keep the PC Connect window open. It displays the current session's QR pairing code. If Windows Firewall prompts, allow Python on **private networks only**. Never enable public-network access or router port forwarding for this app.
+Keep the PC Connect window open. It displays the current session's QR pairing code. After the phone connects, an **Approve / Reject** panel appears directly in that window. If the status says the pairing code was rejected or expired, restart the PC host and scan its new QR code. If Windows Firewall prompts, allow Python on **private networks only**. Never enable public-network access or router port forwarding for this app.
 
 ## Build and install the Android app
 
@@ -40,7 +40,7 @@ The APK is written to `mobile\android\app\build\outputs\apk\debug\app-debug.apk`
 - Enter text on the phone and tap **Send text**; use the shortcut buttons for common keys.
 - Use **Disconnect** on the phone or close the PC host to end the session.
 
-The PC creates a short-lived TLS certificate for each session. The QR code pins that certificate to the Android connection. A new scan is needed after a session ends or the pairing code expires. The PC asks before accepting input from a phone.
+The PC creates a short-lived TLS certificate for each session. The QR code pins that certificate to the Android connection. A new scan is needed after a session ends or the pairing code expires. The PC Connect window shows the connection status and asks for approval before accepting input from a phone.
 
 After scanning, the phone displays whether it is connecting, waiting for approval, connected, or unable to pair. Approve the request in the PC Connect window before the touchpad and keyboard controls appear. If the scan was cancelled or the code could not be read, scan the QR code again.
 

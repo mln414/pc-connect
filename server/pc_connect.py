@@ -379,7 +379,9 @@ class PairingServer:
         request.decision.set()
 
     async def _handle_connection(self, websocket: ServerConnection) -> None:
+        self.ui_events.put(("connection-attempt", None))
         if time.monotonic() >= self._token_expires or self._token_consumed:
+            self.ui_events.put(("pairing-rejected", "Pairing code expired. Restart PC Connect to scan a new code."))
             await websocket.close(1008, "Pairing code expired")
             return
         approved = False
@@ -399,6 +401,10 @@ class PairingServer:
                 or not isinstance(request_payload["token"], str)
                 or not secrets.compare_digest(request_payload["token"], self.token)
             ):
+                self.ui_events.put((
+                    "pairing-rejected",
+                    "The pairing code was rejected. Restart PC Connect and scan its current QR code.",
+                ))
                 raise ProtocolError("Pairing credentials were rejected")
 
             async with self._approval_lock:
@@ -420,6 +426,10 @@ class PairingServer:
             self.ui_events.put(("pairing-request", request))
             approval_timeout = max(0, self._token_expires - time.monotonic())
             if not await asyncio.to_thread(request.decision.wait, approval_timeout):
+                self.ui_events.put((
+                    "pairing-expired",
+                    "The pairing code expired before approval. Restart PC Connect to scan a new code.",
+                ))
                 await websocket.close(1008, "Pairing code expired")
                 return
             if not request.approved or time.monotonic() >= self._token_expires:
@@ -443,6 +453,10 @@ class PairingServer:
                     await websocket.close(1008, "Invalid input event")
                     return
         except asyncio.TimeoutError:
+            self.ui_events.put((
+                "pairing-timeout",
+                "The phone connected but did not send its pairing request. Scan the current PC QR code again.",
+            ))
             await websocket.close(1008, "Pairing request timed out")
         except ProtocolError:
             await websocket.close(1008, "Pairing credentials were rejected")
@@ -473,6 +487,7 @@ class PcConnectWindow:
         self.server: PairingServer | None = None
         self.temp_dir: tempfile.TemporaryDirectory[str] | None = None
         self.qr_image: ImageTk.PhotoImage | None = None
+        self.pending_pairing_request: PairingRequest | None = None
 
         content = ttk.Frame(root, padding=24)
         content.pack(fill="both", expand=True)
@@ -499,6 +514,32 @@ class PcConnectWindow:
             wraplength=360,
             justify="center",
         ).pack(pady=4)
+        self.approval_panel = ttk.LabelFrame(
+            content,
+            text="Phone pairing request",
+            padding=12,
+        )
+        self.approval_message = ttk.Label(
+            self.approval_panel,
+            text="A phone wants to connect.",
+            wraplength=340,
+            justify="center",
+        )
+        self.approval_message.pack(pady=(0, 10))
+        approval_buttons = ttk.Frame(self.approval_panel)
+        approval_buttons.pack(fill="x")
+        self.approve_button = ttk.Button(
+            approval_buttons,
+            text="Approve",
+            command=lambda: self._respond_to_pairing(True),
+        )
+        self.approve_button.pack(side="left", expand=True, fill="x", padx=(0, 6))
+        self.reject_button = ttk.Button(
+            approval_buttons,
+            text="Reject",
+            command=lambda: self._respond_to_pairing(False),
+        )
+        self.reject_button.pack(side="left", expand=True, fill="x", padx=(6, 0))
         self.root.after(100, self._poll_events)
         self.root.after(100, self._start_server)
 
@@ -552,20 +593,43 @@ class PcConnectWindow:
         except Exception as error:
             self.events.put(("server-error", str(error)))
 
+    def _respond_to_pairing(self, approved: bool) -> None:
+        request = self.pending_pairing_request
+        if request is None or self.server is None:
+            return
+        self.pending_pairing_request = None
+        self.approval_panel.pack_forget()
+        self.server.approve(request, approved)
+        if approved:
+            self.status.configure(text="Pairing approved. Connecting the phone…")
+        else:
+            self.status.configure(text="Pairing rejected. The phone cannot control this PC.")
+
     def _poll_events(self) -> None:
         try:
             while True:
                 event_name, details = self.events.get_nowait()
                 if event_name == "started":
                     self.status.configure(text=f"Waiting for phone on port {details}…")
+                elif event_name == "connection-attempt":
+                    self.status.configure(text="Phone reached the PC. Checking its pairing code…")
                 elif event_name == "pairing-request":
-                    approved = messagebox.askyesno(
-                        "Pair mobile device",
-                        "A phone with a valid pairing code wants to control this PC.\n\nAllow input from this phone?",
-                        parent=self.root,
+                    self.pending_pairing_request = details
+                    self.approval_message.configure(
+                        text=f"Phone {details.device_id} is ready to pair and wants to control this PC."
                     )
-                    if self.server is not None:
-                        self.server.approve(details, approved)
+                    self.approval_panel.pack(fill="x", pady=(16, 0))
+                    self.approval_panel.lift()
+                    self.status.configure(text="Approve or reject the phone in this window.")
+                elif event_name == "pairing-rejected":
+                    if self.pending_pairing_request is None:
+                        self.status.configure(text=details)
+                elif event_name == "pairing-timeout":
+                    self.status.configure(text=details)
+                elif event_name == "pairing-expired":
+                    self.pending_pairing_request = None
+                    self.approval_panel.pack_forget()
+                    self.status.configure(text=details)
                 elif event_name == "connected":
                     self.status.configure(text="Phone connected. This PC accepts its input.")
                 elif event_name == "disconnected":

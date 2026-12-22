@@ -4,6 +4,7 @@ import os
 import queue
 import ssl
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -15,11 +16,38 @@ from PIL import Image
 from server.pc_connect import (
     EventRateLimiter,
     PairingServer,
+    PairingRequest,
+    PcConnectWindow,
     ProtocolError,
     make_certificate,
     save_pairing_qr,
     validate_event,
 )
+
+
+class FakeWidget:
+    def __init__(self) -> None:
+        self.options: dict[str, object] = {}
+        self.is_packed = False
+        self.exists = True
+
+    def configure(self, **options: object) -> None:
+        self.options.update(options)
+
+    def pack(self, **_options: object) -> None:
+        self.is_packed = True
+
+    def pack_forget(self) -> None:
+        self.is_packed = False
+
+    def lift(self) -> None:
+        pass
+
+    def winfo_exists(self) -> bool:
+        return self.exists
+
+    def after(self, _delay: int, _callback) -> None:
+        pass
 
 
 class ValidateEventTests(unittest.TestCase):
@@ -139,7 +167,10 @@ class PairingServerTests(unittest.IsolatedAsyncioTestCase):
                     await client.send(json.dumps({"type": "pair", "token": "wrong"}))
                     with self.assertRaises(websockets.exceptions.ConnectionClosed):
                         await client.recv()
-                    self.assertTrue(events.empty())
+                    self.assertEqual(events.get_nowait(), ("connection-attempt", None))
+                    rejected_name, rejected_message = events.get_nowait()
+                    self.assertEqual(rejected_name, "pairing-rejected")
+                    self.assertIn("current QR code", rejected_message)
                     self.assertFalse(server._approval_pending)
 
                 async with websockets.connect(
@@ -147,6 +178,10 @@ class PairingServerTests(unittest.IsolatedAsyncioTestCase):
                     ssl=client_context,
                 ) as client:
                     await client.send(json.dumps({"type": "pair", "token": "ab" * 32}))
+                    self.assertEqual(
+                        await asyncio.to_thread(events.get, True, 5),
+                        ("connection-attempt", None),
+                    )
                     request_name, request = await asyncio.to_thread(events.get, True, 5)
                     self.assertEqual(request_name, "pairing-request")
                     server.approve(request, True)
@@ -159,6 +194,58 @@ class PairingServerTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 server.stop()
                 await asyncio.wait_for(server_task, timeout=5)
+
+
+class PairingApprovalUiTests(unittest.TestCase):
+    def test_pairing_request_shows_persistent_approve_and_reject_controls(self):
+        approval = PcConnectWindow.__new__(PcConnectWindow)
+        approval.events = queue.Queue()
+        approval.root = FakeWidget()
+        approval.status = FakeWidget()
+        approval.approval_panel = FakeWidget()
+        approval.approval_message = FakeWidget()
+        approval.pending_pairing_request = None
+        approval.server = object()
+
+        request = PairingRequest("a1b2c3d4", threading.Event())
+        approval.events.put(("pairing-request", request))
+
+        approval._poll_events()
+
+        self.assertIs(approval.pending_pairing_request, request)
+        self.assertTrue(approval.approval_panel.is_packed)
+        self.assertIn("a1b2c3d4", approval.approval_message.options["text"])
+        self.assertEqual(
+            approval.status.options["text"],
+            "Approve or reject the phone in this window.",
+        )
+        self.assertFalse(request.decision.is_set())
+
+    def test_approval_click_answers_the_waiting_pairing_request(self):
+        approval = PcConnectWindow.__new__(PcConnectWindow)
+        approval.approval_panel = FakeWidget()
+        approval.status = FakeWidget()
+        request = PairingRequest("a1b2c3d4", threading.Event())
+        approval.pending_pairing_request = request
+
+        class FakeServer:
+            decision: tuple[PairingRequest, bool] | None = None
+
+            def approve(self, pairing_request: PairingRequest, approved: bool) -> None:
+                self.decision = (pairing_request, approved)
+                pairing_request.approved = approved
+                pairing_request.decision.set()
+
+        server = FakeServer()
+        approval.server = server
+
+        approval._respond_to_pairing(True)
+
+        self.assertEqual(server.decision, (request, True))
+        self.assertTrue(request.decision.is_set())
+        self.assertFalse(approval.approval_panel.is_packed)
+        self.assertIsNone(approval.pending_pairing_request)
+        self.assertEqual(approval.status.options["text"], "Pairing approved. Connecting the phone…")
 
 
 if __name__ == "__main__":
