@@ -42,6 +42,8 @@ The APK is written to `mobile\android\app\build\outputs\apk\debug\app-debug.apk`
 
 The PC creates a short-lived TLS certificate for each session. The QR code pins that certificate to the Android connection. A new scan is needed after a session ends or the pairing code expires. The PC asks before accepting input from a phone.
 
+After scanning, the phone displays whether it is connecting, waiting for approval, connected, or unable to pair. Approve the request in the PC Connect window before the touchpad and keyboard controls appear. If the scan was cancelled or the code could not be read, scan the QR code again.
+
 See [docs/connection-architecture.md](docs/connection-architecture.md) for pairing, protocol, and security details.
 
 ## Project layout

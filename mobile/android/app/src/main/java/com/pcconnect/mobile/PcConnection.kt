@@ -13,7 +13,7 @@ import javax.net.ssl.X509TrustManager
 
 class PcConnection(
     private val pairingInfo: PairingInfo,
-    private val onState: (String, Boolean) -> Unit,
+    private val onState: (ConnectionStatus) -> Unit,
 ) : WebSocketListener() {
     private val trustManager = PinnedTrustManager(pairingInfo.certificatePin)
     private val client = OkHttpClient.Builder()
@@ -33,7 +33,12 @@ class PcConnection(
     private var isClosing = false
 
     fun connect() {
-        onState("Connecting securely to the PC…", false)
+        onState(
+            ConnectionStatus(
+                ConnectionPhase.CONNECTING,
+                "QR code scanned. Connecting securely to the PC…",
+            ),
+        )
         val request = Request.Builder().url(pairingInfo.url).build()
         webSocket = client.newWebSocket(request, this)
     }
@@ -43,10 +48,15 @@ class PcConnection(
             .put("type", "pair")
             .put("token", pairingInfo.token)
         if (!webSocket.send(pairingRequest.toString())) {
-            onState("Could not send the pairing request.", false)
+            onState(ConnectionStatus(ConnectionPhase.ERROR, "Could not send the pairing request."))
             webSocket.close(1008, "Pairing request could not be sent")
         } else {
-            onState("Waiting for you to approve this phone on the PC…", false)
+            onState(
+                ConnectionStatus(
+                    ConnectionPhase.WAITING_FOR_APPROVAL,
+                    "Pairing request sent. Approve this phone in the PC Connect window.",
+                ),
+            )
         }
     }
 
@@ -55,15 +65,30 @@ class PcConnection(
             when (JSONObject(text).optString("type")) {
                 "paired" -> {
                     isPaired = true
-                    onState("Connected. Your phone can control this PC.", true)
+                    onState(
+                        ConnectionStatus(
+                            ConnectionPhase.CONNECTED,
+                            "Connected. Your phone can control this PC.",
+                        ),
+                    )
                 }
                 else -> {
-                    onState("The PC sent an unsupported response.", false)
+                    onState(
+                        ConnectionStatus(
+                            ConnectionPhase.ERROR,
+                            "The PC sent an unsupported response. Scan a new pairing code.",
+                        ),
+                    )
                     webSocket.close(1008, "Unsupported server response")
                 }
             }
         } catch (_: Exception) {
-            onState("The PC sent an invalid response.", false)
+            onState(
+                ConnectionStatus(
+                    ConnectionPhase.ERROR,
+                    "The PC sent an invalid response. Scan a new pairing code.",
+                ),
+            )
             webSocket.close(1008, "Invalid server response")
         }
     }
@@ -71,18 +96,18 @@ class PcConnection(
     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
         webSocket.close(code, reason)
         if (!isClosing) {
-            onState("The PC disconnected.", false)
+            val message = if (reason.isBlank()) {
+                "The PC disconnected. Scan a new pairing code to reconnect."
+            } else {
+                "PC Connect closed the pairing: $reason"
+            }
+            onState(ConnectionStatus(ConnectionPhase.ERROR, message))
         }
     }
 
     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
         if (!isClosing) {
-            val message = if (t is javax.net.ssl.SSLHandshakeException) {
-                "The PC certificate could not be verified. Scan a fresh pairing code."
-            } else {
-                "Could not connect. Check that the PC and phone share Wi-Fi and scan a fresh code."
-            }
-            onState(message, false)
+            onState(ConnectionStatus(ConnectionPhase.ERROR, connectionFailureMessage(t)))
         }
     }
 
@@ -114,7 +139,7 @@ class PcConnection(
         webSocket?.close(1000, "Phone disconnected")
         client.dispatcher.cancelAll()
         client.connectionPool.evictAll()
-        onState("Disconnected.", false)
+        onState(ConnectionStatus(ConnectionPhase.READY, "Disconnected. Scan a new PC pairing code."))
     }
 
     private fun sendEvent(event: JSONObject) {
@@ -127,5 +152,26 @@ class PcConnection(
         val context = SSLContext.getInstance("TLS")
         context.init(null, arrayOf<TrustManager>(trustManager), null)
         return context
+    }
+
+    private fun connectionFailureMessage(error: Throwable): String {
+        var cause: Throwable? = error
+        while (cause != null) {
+            if (
+                cause is javax.net.ssl.SSLHandshakeException ||
+                cause is javax.net.ssl.SSLPeerUnverifiedException
+            ) {
+                return "The PC certificate could not be verified. Scan a fresh pairing code."
+            }
+            if (
+                cause is java.net.UnknownHostException ||
+                cause is java.net.ConnectException ||
+                cause is java.net.SocketTimeoutException
+            ) {
+                return "Could not reach the PC. Check that both devices are on the same Wi-Fi and scan a fresh code."
+            }
+            cause = cause.cause
+        }
+        return "Could not connect to the PC. Check its PC Connect window and scan a fresh pairing code."
     }
 }

@@ -25,6 +25,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -61,26 +62,38 @@ class MainActivity : ComponentActivity() {
 @androidx.compose.runtime.Composable
 private fun ControllerScreen() {
     val activity = LocalContext.current as ComponentActivity
-    var status by remember { mutableStateOf("Scan the pairing code shown on the PC.") }
-    var isConnected by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf(ConnectionStatus.Ready) }
+    val isConnected = status.isConnected
     var connection by remember { mutableStateOf<PcConnection?>(null) }
     var typedText by remember { mutableStateOf("") }
 
     val qrScanner = rememberLauncherForActivityResult(ScanContract()) { result ->
-        if (result.contents != null) {
+        val scannedContents = result.contents
+        if (scannedContents == null) {
+            status = ConnectionStatus(
+                ConnectionPhase.READY,
+                "No QR code was read. Keep the PC Connect QR code fully in view and try again.",
+            )
+        } else {
+            status = ConnectionStatus(
+                ConnectionPhase.CONNECTING,
+                "QR code scanned. Checking the PC address and security code…",
+            )
             try {
-                val info = PairingInfo.parse(result.contents)
+                val info = PairingInfo.parse(scannedContents)
                 connection?.close()
-                val newConnection = PcConnection(info) { nextStatus, connected ->
+                val newConnection = PcConnection(info) { nextStatus ->
                     activity.runOnUiThread {
                         status = nextStatus
-                        isConnected = connected
                     }
                 }
                 connection = newConnection
                 newConnection.connect()
             } catch (error: Exception) {
-                status = error.message ?: "The QR code is not a valid PC Connect pairing code."
+                status = ConnectionStatus(
+                    ConnectionPhase.ERROR,
+                    error.message ?: "This is not a valid PC Connect pairing code. Scan the code shown in the PC app.",
+                )
             }
         }
     }
@@ -102,16 +115,31 @@ private fun ControllerScreen() {
             textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth(),
         )
-        Text(
-            status,
-            style = MaterialTheme.typography.bodyMedium,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth(),
-        )
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (status.isPending) {
+                    CircularProgressIndicator()
+                }
+                Text(
+                    status.message,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
         if (!isConnected) {
             Button(
                 modifier = Modifier.fillMaxWidth(),
                 onClick = {
+                    status = ConnectionStatus(
+                        ConnectionPhase.SCANNING,
+                        "Scan the PC Connect pairing code.",
+                    )
                     val options = ScanOptions()
                         .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                         .setPrompt("Scan the PC Connect code shown on your PC")
@@ -120,7 +148,13 @@ private fun ControllerScreen() {
                     qrScanner.launch(options)
                 },
             ) {
-                Text("Scan PC pairing code")
+                Text(
+                    if (status.isPending) {
+                        "Scan pairing code again"
+                    } else {
+                        "Scan PC pairing code"
+                    },
+                )
             }
             Text(
                 "Connect your phone and PC to the same Wi-Fi network. Approve pairing on the PC.",
@@ -175,8 +209,10 @@ private fun ControllerScreen() {
                 onClick = {
                     connection?.close()
                     connection = null
-                    isConnected = false
-                    status = "Disconnected. Restart PC Connect on the PC to pair again."
+                    status = ConnectionStatus(
+                        ConnectionPhase.READY,
+                        "Disconnected. Restart PC Connect on the PC to pair again.",
+                    )
                 },
             ) {
                 Text("Disconnect")

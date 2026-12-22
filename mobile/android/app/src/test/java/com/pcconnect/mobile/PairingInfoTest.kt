@@ -24,6 +24,29 @@ class PairingInfoTest {
         assertEquals(validToken, pairing.token)
     }
 
+    class ConnectionStatusTest {
+        @Test
+        fun reportsPendingConnectionPhases() {
+            listOf(
+                ConnectionPhase.SCANNING,
+                ConnectionPhase.CONNECTING,
+                ConnectionPhase.WAITING_FOR_APPROVAL,
+            ).forEach { phase ->
+                assertEquals(true, ConnectionStatus(phase, "pending").isPending)
+            }
+        }
+
+        @Test
+        fun reportsConnectedAndReadyPhases() {
+            assertEquals(
+                true,
+                ConnectionStatus(ConnectionPhase.CONNECTED, "connected").isConnected,
+            )
+            assertEquals(false, ConnectionStatus.Ready.isConnected)
+            assertEquals(false, ConnectionStatus.Ready.isPending)
+        }
+    }
+
     @Test
     fun rejectsUnencryptedConnections() {
         assertThrows(IllegalArgumentException::class.java) {
