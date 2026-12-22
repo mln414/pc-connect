@@ -99,7 +99,8 @@ private fun ControllerScreen() {
     }
 
     DisposableEffect(connection) {
-        onDispose { connection?.close() }
+        val activeConnection = connection
+        onDispose { activeConnection?.close() }
     }
 
     Column(
