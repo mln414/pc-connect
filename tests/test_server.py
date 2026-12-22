@@ -10,12 +10,14 @@ from pathlib import Path
 
 import websockets
 from cryptography.hazmat.primitives import serialization
+from PIL import Image
 
 from server.pc_connect import (
     EventRateLimiter,
     PairingServer,
     ProtocolError,
     make_certificate,
+    save_pairing_qr,
     validate_event,
 )
 
@@ -83,6 +85,20 @@ class CertificateTests(unittest.TestCase):
         self.assertEqual(len(fingerprint), 64)
         self.assertEqual(fingerprint.lower(), fingerprint)
         self.assertTrue(all(character in "0123456789abcdef" for character in fingerprint))
+
+
+class PairingQrTests(unittest.TestCase):
+    def test_saves_pairing_code_as_a_png(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            image_path = Path(temporary_directory) / "pairing.png"
+
+            save_pairing_qr('{"url":"wss://192.168.1.42:8765"}', str(image_path))
+
+            self.assertTrue(image_path.is_file())
+            with Image.open(image_path) as image:
+                self.assertEqual(image.format, "PNG")
+                self.assertGreater(image.width, 0)
+                self.assertGreater(image.height, 0)
 
 
 class PairingServerTests(unittest.IsolatedAsyncioTestCase):

@@ -162,6 +162,13 @@ def local_ipv4_address() -> str:
     return address
 
 
+def save_pairing_qr(payload: str, image_path: str) -> None:
+    qr = qrcode.QRCode(box_size=4, border=4)
+    qr.add_data(payload)
+    qr.make(fit=True)
+    qr.make_image(fill_color="black", back_color="white").save(image_path)
+
+
 class WindowsInput:
     _KEYS = {
         "BACKSPACE": 0x08,
@@ -518,12 +525,8 @@ class PcConnectWindow:
                 },
                 separators=(",", ":"),
             )
-            qr = qrcode.QRCode(box_size=4, border=4)
-            qr.add_data(qr_payload)
-            qr.make(fit=True)
-            with qr.make_image(fill_color="black", back_color="white") as image:
-                image_path = os.path.join(self.temp_dir.name, "pairing.png")
-                image.save(image_path)
+            image_path = os.path.join(self.temp_dir.name, "pairing.png")
+            save_pairing_qr(qr_payload, image_path)
             from PIL import Image
 
             with Image.open(image_path) as image:
