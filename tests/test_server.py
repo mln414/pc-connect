@@ -18,7 +18,12 @@ from server.pc_connect import (
     PairingServer,
     PairingRequest,
     PcConnectWindow,
+    PotPlayerControlError,
     ProtocolError,
+    POTPLAYER_SHORTCUTS,
+    PLAYER_KEY_CODES,
+    PLAYER_MODIFIER_CODES,
+    WindowsInput,
     make_certificate,
     save_pairing_qr,
     validate_event,
@@ -93,6 +98,57 @@ class ValidateEventTests(unittest.TestCase):
                 with self.assertRaises(ProtocolError):
                     validate_event(json.dumps({"type": "text", "text": value}))
 
+    def test_accepts_only_named_potplayer_actions(self):
+        for action in POTPLAYER_SHORTCUTS:
+            with self.subTest(action=action):
+                self.assertEqual(
+                    validate_event(json.dumps({"type": "potplayer", "action": action})),
+                    {"type": "potplayer", "action": action},
+                )
+
+        for event in (
+            {"type": "potplayer", "action": "run"},
+            {"type": "potplayer", "action": ["play_pause"]},
+            {"type": "potplayer", "key": "DELETE"},
+        ):
+            with self.subTest(event=event):
+                with self.assertRaises(ProtocolError):
+                    validate_event(json.dumps(event))
+
+
+class PotPlayerHotkeyTests(unittest.TestCase):
+    def test_requested_video_position_chords_match_ctrl_numpad_shortcuts(self):
+        self.assertEqual(POTPLAYER_SHORTCUTS["video_position_up"], (("CTRL",), "NUMPAD8"))
+        self.assertEqual(POTPLAYER_SHORTCUTS["video_position_down"], (("CTRL",), "NUMPAD2"))
+        self.assertEqual(POTPLAYER_SHORTCUTS["video_position_reset"], (("CTRL",), "NUMPAD5"))
+
+    def test_sends_modifier_key_and_releases_in_reverse_order(self):
+        input_device = WindowsInput.__new__(WindowsInput)
+        input_device._find_potplayer_window = lambda: ("potplayer-window", 1234)
+        input_device._activate_potplayer = lambda _window, _process_id: None
+        input_device._keyboard = lambda *, code=0, scan_code=0, flags=0: (code, flags)
+        sent_inputs: list[tuple[int, int]] = []
+        input_device._send = lambda *events: sent_inputs.extend(events)
+
+        input_device.send_potplayer_action("video_position_up")
+
+        self.assertEqual(
+            sent_inputs,
+            [
+                (PLAYER_MODIFIER_CODES["CTRL"], 0),
+                (PLAYER_KEY_CODES["NUMPAD8"], 0),
+                (PLAYER_KEY_CODES["NUMPAD8"], 0x0002),
+                (PLAYER_MODIFIER_CODES["CTRL"], 0x0002),
+            ],
+        )
+
+    def test_fails_visibly_when_potplayer_is_not_running(self):
+        input_device = WindowsInput.__new__(WindowsInput)
+        input_device._find_potplayer_window = lambda: None
+
+        with self.assertRaisesRegex(PotPlayerControlError, "PotPlayer is not running"):
+            input_device.send_potplayer_action("play_pause")
+
 
 class EventRateLimiterTests(unittest.TestCase):
     def test_limits_events_per_interval_and_resets(self):
@@ -136,6 +192,10 @@ class PairingServerTests(unittest.IsolatedAsyncioTestCase):
 
         class InputSink:
             def handle(self, event):
+                if event.get("action") == "play_pause":
+                    raise PotPlayerControlError(
+                        "PotPlayer is not running. Open a video in PotPlayer and try again."
+                    )
                 received_inputs.put(event)
 
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -186,6 +246,14 @@ class PairingServerTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(request_name, "pairing-request")
                     server.approve(request, True)
                     self.assertEqual(json.loads(await client.recv()), {"type": "paired"})
+                    await client.send(
+                        json.dumps(
+                            {"type": "potplayer", "action": "play_pause"}
+                        )
+                    )
+                    player_error = json.loads(await client.recv())
+                    self.assertEqual(player_error["type"], "player_error")
+                    self.assertIn("PotPlayer is not running", player_error["message"])
                     await client.send(json.dumps({"type": "move", "dx": 2, "dy": -3}))
                     self.assertEqual(
                         await asyncio.to_thread(received_inputs.get, True, 5),

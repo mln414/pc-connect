@@ -33,8 +33,74 @@ PORT = 8765
 PAIRING_LIFETIME_SECONDS = 300
 MAX_EVENTS_PER_SECOND = 120
 
+POTPLAYER_SHORTCUTS: dict[str, tuple[tuple[str, ...], str]] = {
+    "play_pause": ((), "SPACE"),
+    "seek_backward": ((), "LEFT"),
+    "seek_forward": ((), "RIGHT"),
+    "previous_file": ((), "PAGE_UP"),
+    "next_file": ((), "PAGE_DOWN"),
+    "volume_down": ((), "DOWN"),
+    "volume_up": ((), "UP"),
+    "mute": ((), "M"),
+    "fullscreen": (("ALT",), "ENTER"),
+    "speed_down": ((), "Z"),
+    "speed_reset": ((), "X"),
+    "speed_up": ((), "C"),
+    "brightness_down": ((), "NUMPAD2"),
+    "brightness_reset": ((), "NUMPAD5"),
+    "brightness_up": ((), "NUMPAD8"),
+    "video_position_down": (("CTRL",), "NUMPAD2"),
+    "video_position_reset": (("CTRL",), "NUMPAD5"),
+    "video_position_up": (("CTRL",), "NUMPAD8"),
+    "subtitle_toggle": (("ALT",), "H"),
+    "subtitle_position_down": (("ALT",), "NUMPAD2"),
+    "subtitle_position_reset": (("ALT",), "NUMPAD5"),
+    "subtitle_position_up": (("ALT",), "NUMPAD8"),
+    "subtitle_size_down": (("ALT",), "PAGE_DOWN"),
+    "subtitle_size_up": (("ALT",), "PAGE_UP"),
+    "audio_track_menu": ((), "A"),
+    "subtitle_track_menu": ((), "S"),
+    "track_up": ((), "UP"),
+    "track_down": ((), "DOWN"),
+    "track_select": ((), "ENTER"),
+    "track_cancel": ((), "ESCAPE"),
+}
+
+PLAYER_KEY_CODES = {
+    "SPACE": 0x20,
+    "LEFT": 0x25,
+    "UP": 0x26,
+    "RIGHT": 0x27,
+    "DOWN": 0x28,
+    "PAGE_UP": 0x21,
+    "PAGE_DOWN": 0x22,
+    "ENTER": 0x0D,
+    "ESCAPE": 0x1B,
+    "A": 0x41,
+    "C": 0x43,
+    "H": 0x48,
+    "M": 0x4D,
+    "S": 0x53,
+    "X": 0x58,
+    "Z": 0x5A,
+    "NUMPAD2": 0x62,
+    "NUMPAD5": 0x65,
+    "NUMPAD8": 0x68,
+}
+PLAYER_MODIFIER_CODES = {"CTRL": 0x11, "ALT": 0x12}
+POTPLAYER_PROCESS_NAMES = {
+    "potplayer.exe",
+    "potplayer64.exe",
+    "potplayermini.exe",
+    "potplayermini64.exe",
+}
+
 
 class ProtocolError(ValueError):
+    pass
+
+
+class PotPlayerControlError(RuntimeError):
     pass
 
 
@@ -120,6 +186,11 @@ def validate_event(payload: str) -> dict[str, Any]:
         if not isinstance(key, str) or key not in allowed_keys:
             raise ProtocolError("Unsupported key")
         return {"type": "key", "key": key}
+    if event_type == "potplayer":
+        action = event.get("action")
+        if not isinstance(action, str) or action not in POTPLAYER_SHORTCUTS:
+            raise ProtocolError("Unsupported PotPlayer control")
+        return {"type": "potplayer", "action": action}
     raise ProtocolError("Unsupported event type")
 
 
@@ -240,6 +311,47 @@ class WindowsInput:
         self._input = Input
         self._point = Point
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._configure_window_api(wintypes)
+
+    def _configure_window_api(self, wintypes: Any) -> None:
+        ctypes = self._ctypes
+        callback_type = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+        )
+        self._enum_windows_callback_type = callback_type
+        self._user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
+        self._user32.EnumWindows.restype = wintypes.BOOL
+        self._user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        self._user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        self._user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        self._user32.IsWindowVisible.restype = wintypes.BOOL
+        self._user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        self._user32.GetWindowTextLengthW.restype = ctypes.c_int
+        self._user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        self._user32.ShowWindow.restype = wintypes.BOOL
+        self._user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        self._user32.SetForegroundWindow.restype = wintypes.BOOL
+        self._user32.GetForegroundWindow.argtypes = []
+        self._user32.GetForegroundWindow.restype = wintypes.HWND
+        self._kernel32.OpenProcess.argtypes = [
+            wintypes.DWORD,
+            wintypes.BOOL,
+            wintypes.DWORD,
+        ]
+        self._kernel32.OpenProcess.restype = wintypes.HANDLE
+        self._kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        self._kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        self._kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._kernel32.CloseHandle.restype = wintypes.BOOL
 
     def _send(self, *inputs: Any) -> None:
         ctypes = self._ctypes
@@ -269,6 +381,97 @@ class WindowsInput:
                 extra_info=None,
             ),
         )
+
+    def _find_potplayer_window(self) -> tuple[Any, int] | None:
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        matches: list[tuple[Any, int]] = []
+
+        @self._enum_windows_callback_type
+        def collect_window(window: Any, _parameter: int) -> bool:
+            if not self._user32.IsWindowVisible(window):
+                return True
+            if self._user32.GetWindowTextLengthW(window) == 0:
+                return True
+
+            process_id = wintypes.DWORD()
+            self._user32.GetWindowThreadProcessId(
+                window,
+                ctypes.byref(process_id),
+            )
+            handle = self._kernel32.OpenProcess(0x1000, False, process_id.value)
+            if not handle:
+                return True
+
+            try:
+                executable_path = ctypes.create_unicode_buffer(32768)
+                path_length = wintypes.DWORD(len(executable_path))
+                if self._kernel32.QueryFullProcessImageNameW(
+                    handle,
+                    0,
+                    executable_path,
+                    ctypes.byref(path_length),
+                ):
+                    executable_name = os.path.basename(executable_path.value).lower()
+                    if executable_name in POTPLAYER_PROCESS_NAMES:
+                        matches.append((window, process_id.value))
+            finally:
+                self._kernel32.CloseHandle(handle)
+            return True
+
+        if not self._user32.EnumWindows(collect_window, 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return matches[0] if matches else None
+
+    def _activate_potplayer(self, window: Any, process_id: int) -> None:
+        foreground = self._user32.GetForegroundWindow()
+        foreground_pid = self._wintypes.DWORD()
+        if foreground:
+            self._user32.GetWindowThreadProcessId(
+                foreground,
+                self._ctypes.byref(foreground_pid),
+            )
+        if foreground_pid.value != process_id:
+            self._user32.ShowWindow(window, 9)
+            if not self._user32.SetForegroundWindow(window):
+                raise PotPlayerControlError(
+                    "Windows could not focus PotPlayer. Select PotPlayer on the PC and try the control again."
+                )
+            time.sleep(0.05)
+            foreground = self._user32.GetForegroundWindow()
+            foreground_pid = self._wintypes.DWORD()
+            if foreground:
+                self._user32.GetWindowThreadProcessId(
+                    foreground,
+                    self._ctypes.byref(foreground_pid),
+                )
+            if foreground_pid.value != process_id:
+                raise PotPlayerControlError(
+                    "PotPlayer did not become active. Select it on the PC and try the control again."
+                )
+
+    def send_potplayer_action(self, action: str) -> None:
+        shortcut = POTPLAYER_SHORTCUTS.get(action)
+        if shortcut is None:
+            raise ProtocolError("Unsupported PotPlayer control")
+        target = self._find_potplayer_window()
+        if target is None:
+            raise PotPlayerControlError(
+                "PotPlayer is not running. Open a video in PotPlayer and try again."
+            )
+        window, process_id = target
+        self._activate_potplayer(window, process_id)
+        modifiers, key_name = shortcut
+        key_code = PLAYER_KEY_CODES[key_name]
+        modifier_codes = [PLAYER_MODIFIER_CODES[name] for name in modifiers]
+        sequence = [self._keyboard(code=code) for code in modifier_codes]
+        sequence.append(self._keyboard(code=key_code))
+        sequence.append(self._keyboard(code=key_code, flags=0x0002))
+        sequence.extend(
+            self._keyboard(code=code, flags=0x0002)
+            for code in reversed(modifier_codes)
+        )
+        self._send(*sequence)
 
     def handle(self, event: dict[str, Any]) -> None:
         user32 = self._user32
@@ -312,6 +515,9 @@ class WindowsInput:
                 self._keyboard(code=key),
                 self._keyboard(code=key, flags=0x0002),
             )
+            return
+        if event["type"] == "potplayer":
+            self.send_potplayer_action(event["action"])
             return
         if event["type"] == "text":
             utf16_text = event["text"].encode("utf-16-le")
@@ -448,7 +654,14 @@ class PairingServer:
                     return
                 try:
                     event = validate_event(message)
-                    self.input_sink.handle(event)
+                    try:
+                        self.input_sink.handle(event)
+                    except PotPlayerControlError as error:
+                        await websocket.send(
+                            json.dumps(
+                                {"type": "player_error", "message": str(error)}
+                            )
+                        )
                 except ProtocolError:
                     await websocket.close(1008, "Invalid input event")
                     return
