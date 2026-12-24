@@ -14,6 +14,14 @@ The first version uses a native Android app and a Windows PC host. Both devices 
 6. The PC validates each event and uses the Windows `SendInput` API or cursor APIs to apply it.
 7. Either app can end the session. Closing the PC host also ends the session and removes its temporary certificate and private key.
 
+## PotPlayer remote
+
+The connected Android app provides separate mouse/keyboard and PotPlayer tabs. PotPlayer actions are sent as named WebSocket events; the PC accepts only actions in its explicit allowlist, locates a visible PotPlayer process, brings its window to the foreground, and injects the mapped hotkey. Commands are not sent when PotPlayer cannot be found or focused. The PC returns a player-specific error without ending the paired connection.
+
+The controls cover play/pause, five-second seek, previous/next file, volume and mute, video-picture brightness, playback speed and fullscreen, video position, subtitle visibility/position/size, and audio/subtitle track menus. Track selection uses PotPlayer's native menu with up/down/select/cancel buttons on the phone. Video positioning uses Ctrl+NumPad 8/2/5.
+
+The mappings in `server/pc_connect.py` are based on commonly used PotPlayer defaults and may differ with PotPlayer versions or customized hotkeys. Verify or adjust `POTPLAYER_SHORTCUTS` for the installed PotPlayer configuration. Brightness actions affect PotPlayer's video picture, not monitor hardware.
+
 ## Security boundaries
 
 - Bind only to the active private IPv4 interface; do not expose the service to the public internet.
@@ -23,6 +31,7 @@ The first version uses a native Android app and a Windows PC host. Both devices 
 - Expire the one-time pairing secret after five minutes. It cannot be reused or restored after the PC session ends.
 - Do not log typed text, key contents, pairing secrets, or private-key material.
 - Provide a visible connected state, a PC-side stop control, and a way to revoke paired devices.
+- Restrict PotPlayer hotkeys to an explicit action allowlist and target a visible PotPlayer process instead of the currently focused application.
 - Allow Windows Firewall access only on private networks; never use public-network access or router port forwarding.
 - Limit WebSocket message size, rate-limit input events, and validate event types, key names, and value ranges before passing input to Windows.
 
@@ -30,7 +39,7 @@ The first version uses a native Android app and a Windows PC host. Both devices 
 
 - Scan a QR code to connect one Android phone to the Windows PC on the same Wi-Fi network.
 - Pair the phone with explicit PC approval and certificate pinning.
-- Provide basic touchpad, click, scroll, and keyboard input.
+- Provide basic touchpad, click, scroll, and keyboard input, plus an optional PotPlayer-specific remote while connected.
 - Disconnect from either device; stop the PC host to revoke the session.
 
 Persistent device enrollment, remote access outside the local network, multiple simultaneously controlling devices, file transfer, clipboard synchronization, and unattended pairing are out of scope for the initial version. Re-pair after restarting the PC host.

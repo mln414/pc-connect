@@ -38,7 +38,11 @@ The APK is written to `mobile\android\app\build\outputs\apk\debug\app-debug.apk`
 - Tap to left-click; use the buttons for left- and right-click.
 - Drag with two fingers to scroll.
 - Enter text on the phone and tap **Send text**; use the shortcut buttons for common keys.
+- Open the **PotPlayer** tab while connected for playback, seeking, volume, video brightness, video/subtitle positioning and subtitle sizing controls.
+- Open PotPlayer's audio or subtitle track menu from the phone, then use the track navigation buttons to choose an item on the PC.
 - Use **Disconnect** on the phone or close the PC host to end the session.
+
+The PotPlayer remote requires a visible PotPlayer window. Its hotkeys follow the commonly used PotPlayer defaults and are defined in `POTPLAYER_SHORTCUTS` in `server/pc_connect.py`; customized PotPlayer hotkeys may require changing those mappings. PotPlayer hotkeys and track menus have not been tested against every PotPlayer version or user configuration. Brightness controls PotPlayer's video picture, not the PC monitor. If PotPlayer is unavailable or Windows cannot bring it to the front, the phone reports an error while keeping the PC connection active.
 
 The PC creates a short-lived TLS certificate for each session. The QR code pins that certificate to the Android connection. A new scan is needed after a session ends or the pairing code expires. The PC Connect window shows the connection status and asks for approval before accepting input from a phone.
 
