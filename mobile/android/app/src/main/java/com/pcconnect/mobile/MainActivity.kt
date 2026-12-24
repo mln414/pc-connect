@@ -31,8 +31,11 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -67,6 +70,7 @@ private fun ControllerScreen() {
     val isConnected = status.isConnected
     var connection by remember { mutableStateOf<PcConnection?>(null) }
     var typedText by remember { mutableStateOf("") }
+    var selectedPanel by remember { mutableIntStateOf(0) }
 
     val qrScanner = rememberLauncherForActivityResult(ScanContract()) { result ->
         val scannedContents = result.contents
@@ -83,6 +87,7 @@ private fun ControllerScreen() {
             try {
                 val info = PairingInfo.parse(scannedContents)
                 connection?.close()
+                selectedPanel = 0
                 val newConnection = PcConnection(info) { nextStatus ->
                     activity.runOnUiThread {
                         status = nextStatus
@@ -165,46 +170,62 @@ private fun ControllerScreen() {
                 modifier = Modifier.fillMaxWidth(),
             )
         } else {
-            Touchpad(connection)
-            Text("Two fingers scroll. Tap to click.", style = MaterialTheme.typography.bodySmall)
-
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                KeyButton("Tab", "TAB", connection)
-                KeyButton("Enter", "ENTER", connection)
-                KeyButton("Backspace", "BACKSPACE", connection)
-                KeyButton("Esc", "ESCAPE", connection)
-                KeyButton("←", "ARROW_LEFT", connection)
-                KeyButton("↓", "ARROW_DOWN", connection)
-                KeyButton("↑", "ARROW_UP", connection)
-                KeyButton("→", "ARROW_RIGHT", connection)
+            TabRow(selectedTabIndex = selectedPanel) {
+                Tab(
+                    selected = selectedPanel == 0,
+                    onClick = { selectedPanel = 0 },
+                    text = { Text("Mouse & keyboard") },
+                )
+                Tab(
+                    selected = selectedPanel == 1,
+                    onClick = { selectedPanel = 1 },
+                    text = { Text("PotPlayer") },
+                )
             }
+            if (selectedPanel == 0) {
+                Touchpad(connection)
+                Text("Two fingers scroll. Tap to click.", style = MaterialTheme.typography.bodySmall)
 
-            TextField(
-                value = typedText,
-                onValueChange = { typedText = it },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("Type text to send to the PC") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(
-                    onSend = {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    KeyButton("Tab", "TAB", connection)
+                    KeyButton("Enter", "ENTER", connection)
+                    KeyButton("Backspace", "BACKSPACE", connection)
+                    KeyButton("Esc", "ESCAPE", connection)
+                    KeyButton("←", "ARROW_LEFT", connection)
+                    KeyButton("↓", "ARROW_DOWN", connection)
+                    KeyButton("↑", "ARROW_UP", connection)
+                    KeyButton("→", "ARROW_RIGHT", connection)
+                }
+
+                TextField(
+                    value = typedText,
+                    onValueChange = { typedText = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Type text to send to the PC") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(
+                        onSend = {
+                            connection?.sendText(typedText)
+                            typedText = ""
+                        },
+                    ),
+                )
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = typedText.isNotEmpty(),
+                    onClick = {
                         connection?.sendText(typedText)
                         typedText = ""
                     },
-                ),
-            )
-            Button(
-                modifier = Modifier.fillMaxWidth(),
-                enabled = typedText.isNotEmpty(),
-                onClick = {
-                    connection?.sendText(typedText)
-                    typedText = ""
-                },
-            ) {
-                Text("Send text")
+                ) {
+                    Text("Send text")
+                }
+            } else {
+                PotPlayerPanel(connection)
             }
             OutlinedButton(
                 modifier = Modifier.fillMaxWidth(),

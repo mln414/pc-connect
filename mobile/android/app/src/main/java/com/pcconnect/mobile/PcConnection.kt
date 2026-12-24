@@ -72,6 +72,13 @@ class PcConnection(
                         ),
                     )
                 }
+                "player_error" -> {
+                    val message = JSONObject(text).optString(
+                        "message",
+                        "Could not send the PotPlayer command.",
+                    )
+                    onState(ConnectionStatus(ConnectionPhase.CONNECTED, message))
+                }
                 else -> {
                     onState(
                         ConnectionStatus(
@@ -132,6 +139,10 @@ class PcConnection(
     }
 
     fun sendKey(key: String) = sendEvent(JSONObject().put("type", "key").put("key", key))
+
+    fun sendPotPlayerAction(action: String) = sendEvent(
+        JSONObject().put("type", "potplayer").put("action", action),
+    )
 
     fun close() {
         isClosing = true
