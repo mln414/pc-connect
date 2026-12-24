@@ -47,6 +47,23 @@ class PairingInfoTest {
         }
     }
 
+    class PcConnectionCloseTest {
+        @Test
+        fun closingTransportDoesNotReplaceTheCurrentPairingStatus() {
+            val statuses = mutableListOf<ConnectionStatus>()
+            val pairingInfo = PairingInfo(
+                url = "wss://192.168.1.42:8765",
+                certificatePin = "a".repeat(64),
+                token = "b".repeat(64),
+            )
+            val connection = PcConnection(pairingInfo, statuses::add)
+
+            connection.close()
+
+            assertEquals(emptyList<ConnectionStatus>(), statuses)
+        }
+    }
+
     @Test
     fun rejectsUnencryptedConnections() {
         assertThrows(IllegalArgumentException::class.java) {

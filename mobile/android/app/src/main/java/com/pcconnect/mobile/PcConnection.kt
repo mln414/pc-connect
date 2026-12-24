@@ -139,7 +139,6 @@ class PcConnection(
         webSocket?.close(1000, "Phone disconnected")
         client.dispatcher.cancelAll()
         client.connectionPool.evictAll()
-        onState(ConnectionStatus(ConnectionPhase.READY, "Disconnected. Scan a new PC pairing code."))
     }
 
     private fun sendEvent(event: JSONObject) {

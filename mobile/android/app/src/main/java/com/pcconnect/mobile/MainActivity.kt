@@ -35,6 +35,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,9 +99,9 @@ private fun ControllerScreen() {
         }
     }
 
-    DisposableEffect(connection) {
-        val activeConnection = connection
-        onDispose { activeConnection?.close() }
+    val latestConnection = rememberUpdatedState(connection)
+    DisposableEffect(Unit) {
+        onDispose { latestConnection.value?.close() }
     }
 
     Column(
@@ -212,7 +213,7 @@ private fun ControllerScreen() {
                     connection = null
                     status = ConnectionStatus(
                         ConnectionPhase.READY,
-                        "Disconnected. Restart PC Connect on the PC to pair again.",
+                        "Disconnected. Restart PC Connect on the PC, then scan its current QR code.",
                     )
                 },
             ) {
